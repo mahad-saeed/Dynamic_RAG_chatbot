@@ -4,7 +4,9 @@ A proof-of-concept RAG chatbot that keeps its vector database automatically
 in sync with a MySQL source of truth. Unlike typical RAG systems that index
 static files once, this system periodically detects new, updated, and
 deleted records in MySQL and propagates those changes into ChromaDB — so
-the chatbot always answers using current data.
+the chatbot always answers using current data. The chatbot also supports
+multi-turn conversations via threads, with query rewriting so follow-up
+questions resolve correctly.
 
 Built as an audition project. Demonstrates a MySQL → ChromaDB sync pipeline
 using an employee database as the sample dataset.
@@ -19,15 +21,21 @@ sync_engine.py ──► ChromaDB (upsert / delete)
    ▲
 scheduler.py (runs sync_engine on an interval)
 
-chatbot.py ──► retrieves from ChromaDB ──► Groq LLM ──► grounded answer
+chatbot.py:
+  add_message_and_get_response(thread_id, message)
+    ├─► rewrite_query()      — condenses follow-ups into standalone questions
+    ├─► retrieve()           — semantic search against ChromaDB
+    ├─► Groq LLM              — grounded answer, aware of thread history
+    └─► threads/messages      — conversation persisted in MySQL
 ```
 
 **Data model**: normalized MySQL schema — `departments`, `roles`,
-`employees` (with a self-referencing `manager_id`). One employee row
-(joined across all three tables) becomes one chunk in ChromaDB, keyed by
-a deterministic ID (`employee_{id}`). This 1:1 mapping is what makes
-incremental sync tractable — an update or delete always maps to exactly
-one vector DB operation.
+`employees` (with a self-referencing `manager_id`), plus `threads` and
+`messages` for conversation state. One employee row (joined across all
+three tables) becomes one chunk in ChromaDB, keyed by a deterministic ID
+(`employee_{id}`). This 1:1 mapping is what makes incremental sync
+tractable — an update or delete always maps to exactly one vector DB
+operation.
 
 **Change detection**: every table has `created_at` / `updated_at`
 (auto-updated by MySQL). Each sync cycle runs
@@ -49,19 +57,34 @@ production version handling higher write volume or requiring
 near-real-time freshness would likely move to binlog-based CDC
 (e.g. Debezium) instead of polling.
 
+**Conversation threads**: each conversation is a `thread_id` (UUID),
+with messages persisted in MySQL (`threads` / `messages` tables,
+`ON DELETE CASCADE` so deleting a thread cleans up its messages). A new
+message is answered using the full thread history, so the chatbot can
+handle natural follow-ups (e.g. "who is Sara Khan?" → "what department
+is she in?").
+
+**Query rewriting**: naive retrieval on a raw follow-up question (e.g.
+"what department is she in?") fails, because the pronoun has no semantic
+match in ChromaDB. Before retrieving, a dedicated LLM call rewrites the
+follow-up into a standalone question using the conversation history
+(e.g. "what department is Sara Khan in?"), and *that* is what's used for
+retrieval. The user's original message is still what's stored and shown
+in the thread — only the retrieval step uses the rewritten version.
+
 ## Project structure
 
 ```
-db/schema.sql          — table definitions
-src/db.py               — shared MySQL connection
-src/chunking.py          — shared chunk-building logic
-src/ingest_baseline.py   — one-time full ingest (MySQL → ChromaDB)
-src/sync_engine.py       — one sync cycle (detect changes, upsert/delete)
-src/scheduler.py          — runs sync_engine on a loop
-src/chatbot.py            — retrieval + Groq-based generation, CLI chat
-scripts/seed_data.py       — generates fake employee data
-scripts/delete_employee.py — simulates a delete (stands in for a real app's "remove employee" action)
-scripts/check_chroma.py     — inspect a ChromaDB entry directly, for debugging/verification
+db/schema.sql               — table definitions
+src/db.py                   — shared MySQL connection
+src/chunking.py              — shared chunk-building logic
+src/ingest_baseline.py       — one-time full ingest (MySQL → ChromaDB)
+src/sync_engine.py           — one sync cycle (detect changes, upsert/delete)
+src/scheduler.py             — runs sync_engine on a loop
+src/chatbot.py                — retrieval, query rewriting, threaded generation, CLI chat
+scripts/seed_data.py          — generates fake employee data
+scripts/delete_employee.py    — simulates a delete (stands in for a real app's "remove employee" action)
+scripts/check_chroma.py       — inspect a ChromaDB entry directly, for debugging/verification
 ```
 
 ## Setup
@@ -99,7 +122,7 @@ python src/ingest_baseline.py
 python src/scheduler.py
 ```
 
-**Chat with the data**:
+**Chat with the data** (supports multi-turn conversation in one session):
 ```bash
 python src/chatbot.py
 ```
@@ -127,6 +150,20 @@ Within one sync interval (~30s), ask the chatbot about the same
 employee — the answer reflects the change without any manual
 re-ingestion step.
 
+## Demo: conversation threading
+
+```
+You: who is Sara Khan?
+Assistant: Sara Khan is a Senior Software Engineer in the Engineering
+department, based in Lahore...
+
+You: what department is she in?
+Assistant: She works in the Engineering department.
+```
+
+The second question never mentions "Sara Khan" by name — query rewriting
+resolves the pronoun using thread history before retrieval runs.
+
 ## Known limitations
 
 - **Retrieval is semantic, not exact-match.** Queries that require exact
@@ -143,3 +180,7 @@ re-ingestion step.
   `employees` directly; a change to a `department_name` or manager's
   name doesn't currently cascade to re-chunk employees who reference
   them. Worth flagging as a next iteration, not solved here.
+- **Query rewriting adds one extra LLM call per follow-up message.**
+  A deliberate latency/cost tradeoff for retrieval accuracy — reasonable
+  given Groq's inference speed and free tier, but worth noting for a
+  high-volume production setting.
