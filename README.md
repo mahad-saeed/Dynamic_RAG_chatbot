@@ -164,6 +164,27 @@ Assistant: She works in the Engineering department.
 The second question never mentions "Sara Khan" by name — query rewriting
 resolves the pronoun using thread history before retrieval runs.
 
+## MCP server
+
+The chatbot is also exposed as an MCP (Model Context Protocol) tool,
+so any MCP-compatible client can call it without needing to know
+anything about the underlying MySQL/ChromaDB implementation.
+
+Start the server:
+```bash
+python src/mcp_server.py
+```
+
+It exposes one tool, `ask_employee_chatbot(message, thread_id=None)`,
+which returns `{thread_id, answer}` — pass the returned `thread_id`
+back in to continue the same conversation across calls, same as the
+CLI chatbot.
+
+**Note**: this project was built against `mcp` 2.0.0, which recently
+renamed `FastMCP` to `MCPServer` (moved from `mcp.server.fastmcp` to
+`mcp.server.mcpserver`). If you're using an older `mcp` version, adjust
+the import in `src/mcp_server.py` accordingly.
+
 ## Known limitations
 
 - **Retrieval is semantic, not exact-match.** Queries that require exact
